@@ -77,20 +77,76 @@ export function wsUrlForServer(serverUrl, { path = LIVE_STREAM_PATH, pageHttps =
   return url.toString();
 }
 
+/** Convert a server URL into the HTTP(S) base used for API calls (no trailing slash). */
+export function httpUrlForServer(serverUrl, { pageHttps = false } = {}) {
+  const raw = String(serverUrl || '').trim();
+  if (!raw) throw new Error('Add the local PC server URL first.');
+  let url;
+  try { url = new URL(raw); } catch (_) { throw new Error('Use a full server URL such as https://pocket-remix.example.ts.net.'); }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('The server URL must start with https:// or http://.');
+  }
+  if (pageHttps && url.protocol === 'http:' && !isLocalHost(url.hostname)) {
+    throw new Error('This HTTPS page cannot call http:// (mixed content). Expose the PC server over https:// (for example a Cloudflare Tunnel) and use that address.');
+  }
+  return `${url.protocol}//${url.host}`;
+}
+
+/** Build the live WebSocket address with source, mode and chunk options. */
+export function liveStreamUrl(serverUrl, {
+  source = 'tone', mode = 'mix', pageHttps = false, segment = 7.8, overlap = 0.25, separator = ''
+} = {}) {
+  const url = new URL(wsUrlForServer(serverUrl, { pageHttps }));
+  url.searchParams.set('source', String(source || 'tone'));
+  url.searchParams.set('mode', mode === 'stems' ? 'stems' : 'mix');
+  if (mode === 'stems') {
+    url.searchParams.set('segment', String(segment || 7.8));
+    url.searchParams.set('overlap', String(overlap ?? 0.25));
+    if (separator) url.searchParams.set('separator', String(separator));
+  }
+  return url.toString();
+}
+
+/** Fetch the PC server's live source list (test tone, WASAPI loopback, PipeWire monitors). */
+export async function fetchLiveSources(serverUrl, { fetchImpl = globalThis.fetch, pageHttps = false } = {}) {
+  if (typeof fetchImpl !== 'function') throw new Error('This browser has no fetch().');
+  const base = httpUrlForServer(serverUrl, { pageHttps });
+  const response = await fetchImpl(`${base}/api/live/sources`, { headers: { Accept: 'application/json' } });
+  if (!response.ok) throw new Error(`The PC server returned HTTP ${response.status} for live sources.`);
+  const body = await response.json();
+  const sources = Array.isArray(body?.sources) ? body.sources.filter((item) => item && item.id) : [];
+  return { sources, capabilities: body?.capabilities || {}, plan: body?.plan || null };
+}
+
 export function parseLiveHello(text) {
   let hello;
   try { hello = JSON.parse(String(text)); } catch (_) { throw new Error('The PC server did not send a JSON live hello.'); }
   if (!hello || hello.type !== 'hello') throw new Error('The first stream message was not a live hello.');
+  const mode = hello.mode === 'stems' ? 'stems' : 'mix';
   const sampleRate = Number(hello.sampleRate ?? hello.sample_rate);
-  const channels = Number(hello.channels);
-  const blockFrames = Number(hello.blockFrames ?? hello.block_frames);
   if (!(sampleRate >= 8000 && sampleRate <= 192000)) throw new Error('Unsupported live stream sample rate.');
-  if (!(channels >= 1 && channels <= 2)) throw new Error('Only mono or stereo live streams are supported.');
+  const blockFrames = Number(hello.blockFrames ?? hello.block_frames);
   if (!(blockFrames >= 128 && blockFrames <= 60000)) throw new Error('Unsupported live stream block size.');
+  const error = hello.error ? String(hello.error) : '';
+  if (mode === 'stems') {
+    const stems = Array.isArray(hello.stems) ? hello.stems.map(String) : [];
+    const channels = Number(hello.stemChannels ?? hello.stem_channels ?? hello.channels);
+    const totalChannels = Number(hello.totalChannels ?? hello.total_channels ?? channels * Math.max(1, stems.length));
+    if (stems.length !== 4 || channels !== 2 || totalChannels !== 8) {
+      throw new Error('A four-stem live stream needs vocals, drums, bass and other in stereo (8 channels).');
+    }
+    return {
+      mode, stems, sampleRate, channels, totalChannels, blockFrames, error,
+      format: String(hello.format || LIVE_STREAM_FORMAT),
+      source: String(hello.source || 'live'),
+      chunkSeconds: Number(hello.chunkSeconds ?? hello.chunk_seconds ?? 7.8) || 7.8,
+      overlap: Number(hello.overlap ?? 0.25)
+    };
+  }
+  const channels = Number(hello.channels);
+  if (!(channels >= 1 && channels <= 2)) throw new Error('Only mono or stereo live streams are supported.');
   return {
-    sampleRate,
-    channels,
-    blockFrames,
+    mode, stems: [], sampleRate, channels, totalChannels: channels, blockFrames, error,
     format: String(hello.format || LIVE_STREAM_FORMAT),
     source: String(hello.source || 'live')
   };
@@ -102,7 +158,7 @@ export function decodePcm16(input, channels = 1) {
   if (input instanceof ArrayBuffer) buffer = input;
   else if (ArrayBuffer.isView(input)) buffer = input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength);
   else buffer = new ArrayBuffer(0);
-  const ch = Math.max(1, Math.min(2, Math.trunc(Number(channels)) || 1));
+  const ch = Math.max(1, Math.min(8, Math.trunc(Number(channels)) || 1));
   const frames = Math.floor(buffer.byteLength / (ch * 2));
   const out = [];
   for (let c = 0; c < ch; c++) out.push(new Float32Array(frames));
@@ -152,6 +208,8 @@ export class LiveInputEngine {
     this._analyser = null;
     this._analyserBuf = null;
     this._detach = null;
+    this._stemGains = {};
+    this._stemDetaches = [];
     this._ws = null;
     this._osc = null;
     this._timer = null;
@@ -187,7 +245,9 @@ export class LiveInputEngine {
       underruns: this._underruns,
       latencyMs,
       sampleRate: this.sampleRate,
-      channels: LIVE_CHANNELS,
+      channels: this._hello?.totalChannels || LIVE_CHANNELS,
+      streamMode: this._hello?.mode || 'mix',
+      stems: this._hello?.stems || [],
       capabilities: this.capabilities()
     };
   }
@@ -269,16 +329,6 @@ export class LiveInputEngine {
     this.stop();
     await this.engine.ensureRunning();
     const ctx = this.engine.ctx;
-    const playGain = ctx.createGain();
-    playGain.gain.value = 0.9;
-    this._playGain = playGain;
-    this._detach = this.engine.attachLiveNode(playGain, 'mix');
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.2;
-    playGain.connect(analyser);
-    this._analyser = analyser;
-    this._analyserBuf = new Float32Array(512);
     this.mode = 'stream';
     this.running = false;
     this._hello = null;
@@ -295,6 +345,7 @@ export class LiveInputEngine {
     ws.addEventListener('message', (event) => {
       try {
         if (typeof event.data === 'string') this._handleHello(event.data);
+        else if (this._hello?.mode === 'stems') this._handleStemsPcm(event.data);
         else this._handlePcm(event.data);
       } catch (err) { this._streamError(err); }
     });
@@ -314,12 +365,89 @@ export class LiveInputEngine {
   _handleHello(text) {
     const hello = parseLiveHello(text);
     this._hello = hello;
-    this.running = true;
     this._nextStart = this.context.currentTime + 0.14;
-    this.sourceLabel = `PC stream · ${hello.source} · ${(hello.sampleRate / 1000).toFixed(1)} kHz`;
+    this._setupStreamOutputs(hello);
+    this.sourceLabel = hello.mode === 'stems'
+      ? `PC four-stem stream · ${hello.source} · ${(hello.sampleRate / 1000).toFixed(1)} kHz`
+      : `PC stream · ${hello.source} · ${(hello.sampleRate / 1000).toFixed(1)} kHz`;
+    if (hello.error) {
+      this.running = false;
+      this._setStatus(hello.error, 'warn');
+      return;
+    }
+    this.running = true;
     if (!this._timer) this._timer = setInterval(() => this._tick(), 90);
-    this._setStatus('Streaming live audio from your PC. Blocks are buffered 120 ms ahead; late blocks are dropped instead of adding delay.', 'ok');
-    this._notify();
+    this._setStatus(
+      hello.mode === 'stems'
+        ? 'Streaming four live stems from your PC into the faders, mute/solo, FX racks, master EQ and recording. Chunks arrive in bursts; late audio is dropped rather than adding delay.'
+        : 'Streaming live audio from your PC. Blocks are buffered 120 ms ahead; late blocks are dropped instead of adding delay.',
+      'ok'
+    );
+  }
+
+  _setupStreamOutputs(hello) {
+    const ctx = this.engine.ctx;
+    for (const gain of Object.values(this._stemGains)) {
+      try { gain.disconnect(); } catch (_) { /* already disconnected */ }
+    }
+    for (const detach of this._stemDetaches) { try { detach(); } catch (_) { /* already detached */ } }
+    this._stemGains = {};
+    this._stemDetaches = [];
+    if (hello.mode === 'stems') {
+      const meterBus = ctx.createGain();
+      meterBus.gain.value = 1;
+      this._playGain = meterBus;
+      for (const key of hello.stems) {
+        const gain = ctx.createGain();
+        gain.gain.value = 1;
+        gain.connect(meterBus);
+        this._stemGains[key] = gain;
+        this._stemDetaches.push(this.engine.attachLiveNode(gain, key));
+      }
+    } else {
+      const gain = ctx.createGain();
+      gain.gain.value = 0.9;
+      this._playGain = gain;
+      this._detach = this.engine.attachLiveNode(gain, 'mix');
+    }
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.2;
+    this._playGain.connect(analyser);
+    this._analyser = analyser;
+    this._analyserBuf = new Float32Array(512);
+  }
+
+  _handleStemsPcm(data) {
+    if (!this.running || !this._hello || this._hello.mode !== 'stems' || !this._playGain) return;
+    const ctx = this.engine.ctx;
+    const { sampleRate, stems } = this._hello;
+    const decoded = decodePcm16(data, 8);
+    if (!decoded.frames) return;
+    const duration = decoded.frames / sampleRate;
+    const point = liveSchedulePoint(ctx.currentTime, this._nextStart, { duration, lead: 0.2, maxLead: 8.0 });
+    if (point.dropped) this._dropped += 1;
+    if (point.underrun) this._underruns += 1;
+    this._blocks += 1;
+    for (let index = 0; index < stems.length; index++) {
+      const target = this._stemGains[stems[index]];
+      const left = decoded.channels[index * 2];
+      const right = decoded.channels[index * 2 + 1] || left;
+      if (!target || !left) continue;
+      const buffer = ctx.createBuffer(2, decoded.frames, sampleRate);
+      buffer.copyToChannel(left, 0);
+      buffer.copyToChannel(right, 1);
+      const node = ctx.createBufferSource();
+      node.buffer = buffer;
+      node.connect(target);
+      node.start(point.startAt);
+      this._sources.add(node);
+      node.addEventListener('ended', () => {
+        this._sources.delete(node);
+        try { node.disconnect(); } catch (_) { /* already disconnected */ }
+      });
+    }
+    this._nextStart = point.startAt + duration;
   }
 
   _handlePcm(data) {
@@ -384,6 +512,12 @@ export class LiveInputEngine {
     if (this._inputGain) { try { this._inputGain.disconnect(); } catch (_) { /* already disconnected */ } this._inputGain = null; }
     if (this._analyser) { try { this._analyser.disconnect(); } catch (_) { /* already disconnected */ } this._analyser = null; }
     if (this._playGain) { try { this._playGain.disconnect(); } catch (_) { /* already disconnected */ } this._playGain = null; }
+    for (const gain of Object.values(this._stemGains)) {
+      try { gain.disconnect(); } catch (_) { /* already disconnected */ }
+    }
+    for (const detach of this._stemDetaches) { try { detach(); } catch (_) { /* already detached */ } }
+    this._stemGains = {};
+    this._stemDetaches = [];
     if (typeof this._detach === 'function') { try { this._detach(); } catch (_) { /* already detached */ } this._detach = null; }
     const wasActive = this.running || this.mode !== 'idle';
     this.running = false;

@@ -38,7 +38,7 @@ import {
 import {
   isIosNative, iosGetInfo, iosSetNowPlaying, iosOnRemoteCommand, iosCanShare, iosShareBlob
 } from './ios-bridge.js';
-import { LiveInputEngine, wsUrlForServer } from './live-input.js';
+import { LiveInputEngine, wsUrlForServer, liveStreamUrl, fetchLiveSources, httpUrlForServer } from './live-input.js';
 
 const TARGETS = ['mix', ...STEM_KEYS];
 const TARGET_LABELS = { mix: 'Mix', vocals: 'Vocals', drums: 'Drums', bass: 'Bass', other: 'Other' };
@@ -72,6 +72,8 @@ let midiSampler = null;
 let midiSnapshot = null;
 let liveInput = null;
 let liveSnapshot = null;
+let liveServerSources = [];
+let liveServerNotes = [];
 let midiSync = { mapping: '', monitor: '', virtual: '', lastNotified: 0 };
 let historyGesture = { key: '', time: 0 };
 let desktopLogLines = [];
@@ -4438,6 +4440,15 @@ function renderLiveInputUI() {
   if (dom.liveLevel) dom.liveLevel.value = Math.round(clamp(Number(snap.level) || 0, 0, 1) * 100);
   if (dom.btnLiveStart) dom.btnLiveStart.disabled = Boolean(snap.running);
   if (dom.btnLiveStop) dom.btnLiveStop.disabled = !snap.running && snap.mode === 'idle';
+  if (dom.liveInputStats) {
+    const bits = [
+      `${snap.blocks || 0} blocks`, `${snap.dropped || 0} dropped`, `${snap.underruns || 0} underruns`,
+      `${snap.latencyMs || 0} ms buffered ahead`, `${((snap.sampleRate || 0) / 1000).toFixed(1)} kHz`
+    ];
+    if (snap.streamMode === 'stems') bits.push('four stems on the PC');
+    dom.liveInputStats.textContent = bits.join(' · ');
+  }
+  if (dom.btnLiveBenchmark) dom.btnLiveBenchmark.disabled = !state.serverUrl;
 }
 
 function liveSourceOptions(caps) {
@@ -4456,6 +4467,13 @@ function liveSourceOptions(caps) {
       disabled: !caps.getUserMedia
     });
   }
+  for (const source of liveServerSources) {
+    options.push({
+      value: `server:${source.id}`,
+      label: `PC · ${source.name}${source.detail ? ` · ${source.detail}` : ''}`,
+      disabled: false
+    });
+  }
   return options;
 }
 
@@ -4464,6 +4482,17 @@ async function refreshLiveSources() {
   const caps = liveInput.capabilities();
   await liveInput.refreshDevices();
   liveSnapshot = liveInput.snapshot();
+  liveServerSources = [];
+  liveServerNotes = [];
+  if (state.serverUrl) {
+    try {
+      const info = await fetchLiveSources(state.serverUrl, { pageHttps: location.protocol === 'https:' });
+      liveServerSources = info.sources;
+      liveServerNotes = info.capabilities?.notes || [];
+    } catch (err) {
+      liveServerNotes = [err?.message || 'Could not list the PC live sources.'];
+    }
+  }
   if (dom.liveSourceSelect) {
     const previous = dom.liveSourceSelect.value;
     dom.liveSourceSelect.innerHTML = '';
@@ -4481,6 +4510,11 @@ async function refreshLiveSources() {
   if (dom.liveStreamUrl && !dom.liveStreamUrl.value && state.serverUrl) {
     try { dom.liveStreamUrl.value = wsUrlForServer(state.serverUrl, { pageHttps: location.protocol === 'https:' }); } catch (_) { /* mixed-content hint only */ }
   }
+  if (dom.liveServerNote) {
+    dom.liveServerNote.textContent = liveServerSources.length
+      ? `${liveServerSources.length} PC live source${liveServerSources.length === 1 ? '' : 's'} listed. Four-stem mode needs Demucs on your PC; the mix mode works without it.`
+      : (liveServerNotes.length ? liveServerNotes.join(' ') : 'Connect the PC server to list its loopback and test-tone sources.');
+  }
   renderLiveInputUI();
 }
 
@@ -4488,8 +4522,21 @@ async function startLiveInput() {
   if (!liveInput) return;
   try {
     const value = dom.liveSourceSelect?.value || 'tone';
-    if (value.startsWith('device:')) liveSnapshot = await liveInput.startDevice(value.slice('device:'.length));
-    else liveSnapshot = await liveInput.startTone();
+    if (value.startsWith('device:')) {
+      liveSnapshot = await liveInput.startDevice(value.slice('device:'.length));
+    } else if (value.startsWith('server:')) {
+      if (!state.serverUrl) throw new Error('Set the PC server URL in Music → Local preprocessing server first.');
+      const url = liveStreamUrl(state.serverUrl, {
+        source: value.slice('server:'.length),
+        mode: dom.liveModeSelect?.value === 'stems' ? 'stems' : 'mix',
+        pageHttps: location.protocol === 'https:',
+        segment: 7.8,
+        overlap: 0.25
+      });
+      liveSnapshot = await liveInput.startStream(url);
+    } else {
+      liveSnapshot = await liveInput.startTone();
+    }
     renderLiveInputUI();
   } catch (err) {
     liveSnapshot = { ...liveInput.snapshot(), status: err?.message || 'Could not start live input.', tone: 'warn' };
@@ -4525,6 +4572,32 @@ function streamLiveFromPc() {
   }
 }
 
+async function benchmarkLiveOnPc() {
+  if (!dom.liveBenchmarkResult) return;
+  if (!state.serverUrl) {
+    dom.liveBenchmarkResult.textContent = 'Set the PC server URL in Music → Local preprocessing server first.';
+    return;
+  }
+  dom.liveBenchmarkResult.textContent = 'Running a 2-chunk htdemucs benchmark on your PC…';
+  try {
+    const base = httpUrlForServer(state.serverUrl, { pageHttps: location.protocol === 'https:' });
+    const url = new URL('/api/live/benchmark', base);
+    url.searchParams.set('chunks', '2');
+    url.searchParams.set('segment', '7');
+    const response = await fetch(url, { method: 'POST', headers: { Accept: 'application/json' } });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.detail || body.error || `PC benchmark failed (HTTP ${response.status}).`);
+    if (body.available === false) {
+      dom.liveBenchmarkResult.textContent = `PC benchmark unavailable: ${body.error || body.detail || 'Demucs is not installed.'}`;
+      return;
+    }
+    const limit = body.plan?.realtimeRtfBelow ?? 0.75;
+    dom.liveBenchmarkResult.textContent = `PC benchmark: RTF ${body.realTimeFactor} · ${body.averageChunkSeconds} s per ${body.segmentSeconds} s chunk · peak ${body.peakGpuMemoryMb} MB VRAM · ${body.continuousLiveFourStem ? `continuous four-stem live: yes (RTF < ${limit})` : `continuous four-stem live: not yet (needs RTF < ${limit})`} · ${body.gpu || body.device || ''}`;
+  } catch (err) {
+    dom.liveBenchmarkResult.textContent = err?.message || 'The PC benchmark failed.';
+  }
+}
+
 function updateCapabilityNotice() {
   if (!dom.capabilityNotice) return;
   const caps = browserCapabilities();
@@ -4546,7 +4619,7 @@ async function updateSettingsDiagnostics() {
   lines.push(`Network: ${navigator.onLine ? 'online' : 'offline'} · Service worker: ${caps.serviceWorker ? 'supported' : 'unavailable'} · Display: ${caps.standalone ? 'home-screen app' : 'browser tab'}`);
   if (liveInput) {
     const live = liveInput.snapshot();
-    lines.push(`Live input: ${live.running ? live.source : 'idle'} · microphone ${live.capabilities.getUserMedia ? 'available' : 'unavailable'} · WebSocket ${live.capabilities.webSocket ? 'ready' : 'unavailable'}`);
+    lines.push(`Live input: ${live.running ? live.source : 'idle'} · ${live.streamMode === 'stems' ? 'four stems' : 'stereo mix'} · ${live.blocks || 0} blocks · ${live.dropped || 0} dropped · ${live.underruns || 0} underruns · ${live.latencyMs || 0} ms ahead · microphone ${live.capabilities.getUserMedia ? 'available' : 'unavailable'} · WebSocket ${live.capabilities.webSocket ? 'ready' : 'unavailable'} · ${liveServerSources.length} PC sources`);
   }
   try {
     const est = await estimateStorage();
@@ -6397,6 +6470,7 @@ function bindEvents() {
   if (dom.btnLiveStop) dom.btnLiveStop.addEventListener('click', stopLiveInput);
   if (dom.btnLiveRefresh) dom.btnLiveRefresh.addEventListener('click', () => { refreshLiveSources().catch(() => {}); });
   if (dom.btnLiveStream) dom.btnLiveStream.addEventListener('click', streamLiveFromPc);
+  if (dom.btnLiveBenchmark) dom.btnLiveBenchmark.addEventListener('click', () => { benchmarkLiveOnPc(); });
   dom.btnPickFiles.addEventListener('click', () => dom.fileInput.click());
   dom.fileInput.addEventListener('change', () => {
     // Copy the live FileList before clearing the input; clearing .value can

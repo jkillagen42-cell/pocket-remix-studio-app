@@ -278,14 +278,25 @@
             </div>
           </div>
           <div>
+            <div class="form-row">
+              <label for="liveModeSelect">PC stream mode</label>
+              <select id="liveModeSelect">
+                <option value="mix">Stereo mix (works without Demucs)</option>
+                <option value="stems">Four stems on the PC (Demucs required)</option>
+              </select>
+            </div>
             <div class="form-row inline-form">
               <label for="liveStreamUrl">PC server stream (WebSocket)</label>
               <div class="input-with-btn"><input id="liveStreamUrl" type="url" inputmode="url" autocomplete="off" placeholder="wss://pocket-remix.tailnet.ts.net/ws/live"><button id="btnLiveStream" class="secondary-btn" type="button">Stream</button></div>
             </div>
-            <p class="fineprint">An HTTPS PWA needs a wss:// address (mixed content blocks ws://); expose the PC server with a free HTTPS tunnel or reverse proxy. The PC server streams the test tone first; system-audio capture is documented for Windows WASAPI and Linux PipeWire.</p>
+            <div class="button-row"><button id="btnLiveBenchmark" class="mini-btn" type="button" disabled>Benchmark PC</button></div>
+            <p class="fineprint" id="liveBenchmarkResult">Run a 2-chunk htdemucs benchmark on your PC to see live RTF and VRAM.</p>
+            <p class="fineprint">An HTTPS PWA needs a wss:// address (mixed content blocks ws://); expose the PC server with a free HTTPS tunnel or reverse proxy. Mix mode needs no Demucs; four-stem mode separates 7.8 s chunks with overlap-add on your PC (RTF must be below hop/segment).</p>
+            <p class="fineprint" id="liveServerNote">Connect the PC server to list its loopback and test-tone sources.</p>
           </div>
         </div>
         <p class="fineprint" id="liveInputStatus">Idle. Choose a source and tap Start live input.</p>
+        <p class="fineprint" id="liveInputStats">0 blocks · 0 dropped · 0 underruns · 0 ms buffered ahead</p>
       </section>
 
       <div class="two-col">
