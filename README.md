@@ -17,7 +17,7 @@ No account, subscription, paid API, cloud processing or Apple Developer Program 
 
 ## Hosting
 
-GitHub Pages serves this repository straight from `main` (branch deployment, folder `/`, static build via `.nojekyll`); there is no build step or server. This repository is updated from a private development repository, which copies only the files needed for the PWA here.
+GitHub Pages deploys this repository with GitHub Actions (`.github/workflows/pages.yml`) on every push to `main` — no build step and no server. This repository is updated from a private development repository, which copies only the files needed for the PWA here.
 
 ## What is here
 
