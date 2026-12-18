@@ -258,6 +258,36 @@
         </section>
       </div>
 
+      <section class="panel" id="liveInputPanel">
+        <div class="panel-title-row"><div><p class="eyebrow">LIVE INPUT — PROTOTYPE</p><h2>Live audio input engine</h2></div><span class="status-pill" id="liveInputPill">Off</span></div>
+        <p class="fineprint">Route live audio through the existing mixer, FX, master EQ, limiter and recording. Use an iPhone microphone or USB interface (Safari getUserMedia), a generated test tone, or a 16-bit stereo stream from the optional PC server. iOS Safari cannot capture other apps' audio; live four-stem GPU separation is still research (see docs/LIVE_INPUT_RESEARCH.md).</p>
+        <div class="two-col">
+          <div>
+            <div class="form-row">
+              <label for="liveSourceSelect">Live source</label>
+              <select id="liveSourceSelect"><option value="tone">Test tone · 220 Hz (no microphone or PC needed)</option></select>
+            </div>
+            <div class="button-row">
+              <button id="btnLiveStart" class="primary-btn" type="button">Start live input</button>
+              <button id="btnLiveStop" class="secondary-btn" type="button" disabled>Stop</button>
+              <button id="btnLiveRefresh" class="mini-btn" type="button">Refresh sources</button>
+            </div>
+            <div class="form-row">
+              <label for="liveLevel">Input level</label>
+              <progress id="liveLevel" max="100" value="0" style="width:100%"></progress>
+            </div>
+          </div>
+          <div>
+            <div class="form-row inline-form">
+              <label for="liveStreamUrl">PC server stream (WebSocket)</label>
+              <div class="input-with-btn"><input id="liveStreamUrl" type="url" inputmode="url" autocomplete="off" placeholder="wss://pocket-remix.tailnet.ts.net/ws/live"><button id="btnLiveStream" class="secondary-btn" type="button">Stream</button></div>
+            </div>
+            <p class="fineprint">An HTTPS PWA needs a wss:// address (mixed content blocks ws://); expose the PC server with a free HTTPS tunnel or reverse proxy. The PC server streams the test tone first; system-audio capture is documented for Windows WASAPI and Linux PipeWire.</p>
+          </div>
+        </div>
+        <p class="fineprint" id="liveInputStatus">Idle. Choose a source and tap Start live input.</p>
+      </section>
+
       <div class="two-col">
         <section class="panel">
           <div class="panel-title-row"><div><p class="eyebrow">ON THIS DEVICE</p><h2>Offline Library</h2></div><span class="mini-count" id="offlineCount">0 tracks</span></div>
@@ -642,6 +672,7 @@
             <li><strong>Capture it.</strong> Record Live, Export WAV, or save the session to reload later.</li>
             <li><strong>Go hardware.</strong> MIDI → Enable MIDI with a Nektar Impact LX25+ (Pad Map 1) or any USB MIDI controller. Profiles, MIDI Learn and the virtual LX25+ surface are in the MIDI tab.</li>
             <li><strong>Go desktop.</strong> The Windows/Linux desktop app keeps the same studio, adds Web MIDI permission handling and one-click local server install/start/stop in MIDI → Desktop &amp; audio. Python 3.10–3.12 and FFmpeg remain separate prerequisites.</li>
+            <li><strong>Go live.</strong> Music → Live audio input: start a test tone, an iPhone microphone/USB interface or a PC WebSocket stream. Live audio flows through the mixer, FX, master EQ and recording; PC system-audio capture and live GPU stems are in docs/LIVE_INPUT_RESEARCH.md.</li>
           </ol>
           <h3 class="subhead">Free iPhone 11 install &amp; offline use</h3>
           <ol class="guide-list">
@@ -662,6 +693,7 @@
             <div class="status-row"><span class="tag verified">Working with setup</span><p><strong>Spotify control &amp; official playback.</strong> Optional Spotify login with your own free Client ID (PKCE), Web API browsing/control and Web Playback SDK in-browser playback where Spotify allows it (Premium, browser support). DRM prevents any remixing; enforced by design.</p></div>
             <div class="status-row"><span class="tag verified">Automated checks</span><p><strong>LX25+ MIDI engine, profiles, Learn, sampler and desktop bridge.</strong> Unit tests cover preset detection (official Presets 1/4/5 CC numbers), pad/knob/fader/transport routing, Learn overrides, keyboard zone and stuck-note protection. Headless browser E2E covers the virtual surface, MIDI simulation, undo/redo, mapping editor, Learn, Program Change switching, panic and sampler voices. <strong>No physical LX25+ was available:</strong> transport CC 102–107 is a community convention and Learnable; hardware behavior is unverified.</p></div>
             <div class="status-row"><span class="tag verified">Automated checks</span><p><strong>Installable PWA + offline mode.</strong> Node tests verify the standalone manifest, real 180/192/512 PNG icons, every service-worker app-shell entry and the complete ES-module graph. Headless Chromium E2E registers the service worker, reloads with the network disabled and launches the demo offline. Safari Home Screen install and real iPhone storage still need a device check.</p></div>
+            <div class="status-row"><span class="tag experimental">Prototype</span><p><strong>Live audio input.</strong> Choose a test tone, an iPhone microphone/USB interface (Safari getUserMedia; installed Home Screen apps need iOS 14.5+) or a 16-bit stereo WebSocket stream from the optional PC server. Live audio enters the existing mixer, FX, master EQ, limiter and recording; a 120 ms jitter buffer drops late blocks instead of adding delay. iOS Safari cannot capture other apps' audio, and real-time GPU four-stem separation for live input still needs benchmarking on the RTX 3060 Ti / RTX 2070 PCs.</p></div>
             <div class="status-row"><span class="tag experimental">Built, verify on your PCs</span><p><strong>Windows 11 and Linux desktop packages.</strong> Electron shell with secure prs:// protocol, NSIS installer/portable exe and AppImage/.deb build jobs. Not yet launched or listened to on the Ryzen 9 5950X / RTX 3060 Ti PC or Ryzen 7 2700 / RTX 2070 Zorin PC. Audio follows the OS default route (Voicemeeter / PipeWire / PulseAudio / ALSA); there is no bundled ASIO or loopback driver.</p></div>
             <div class="status-row"><span class="tag verified">Working with setup</span><p><strong>Multi-song projects &amp; scene chains.</strong> Sessions → Project songs &amp; scenes keeps an ordered set of songs with per-song mixer/FX, quantize, loop, cues, pad banks and captured scene snapshots. Songs and scenes switch from the UI and from MIDI mappings in the Project group. Audio is referenced, not embedded; a song loads from the demo, Offline Library or local server, and missing audio asks for re-import.</p></div>
             <div class="status-row"><span class="tag verified">Working with setup</span><p><strong>Portable project files.</strong> Sessions → Project file exports/imports the multi-song project with scene chains, saved sessions, preferences and MIDI profiles as .prs.json. Audio is not embedded; stem-cache hints (offline ID, server path, content hash) travel with each song, and legacy single-song files still import. Redo history and grouped continuous MIDI gestures are included.</p></div>

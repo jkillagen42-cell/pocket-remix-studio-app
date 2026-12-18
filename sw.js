@@ -17,6 +17,7 @@ const APP_SHELL = [
   './js/stem-separator.js',
   './js/demo-song.js',
   './js/library.js',
+  './js/live-input.js',
   './js/spotify.js',
   './js/server-client.js',
   './js/cache-utils.js',

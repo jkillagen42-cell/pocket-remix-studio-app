@@ -434,6 +434,23 @@ export class AudioEngine {
     this._emit('trackloaded', { duration: this.duration, bpm: this.bpm, keyLock: this.keyLockActive });
   }
 
+  /**
+   * Connect an external live source (microphone, test tone or PC stream) into
+   * the existing mixer: 'mix' enters the master sum before the mix FX rack,
+   * master EQ, compressor and recording destination; a stem key enters that
+   * stem's pitch/fader chain. Returns a disconnect function.
+   */
+  attachLiveNode(node, target = 'mix') {
+    if (!this.initialized) throw new Error('The audio engine is not ready.');
+    let destination;
+    if (target === 'mix') destination = this.masterSum;
+    else if (STEM_KEYS.includes(target)) destination = this.pitchNodes[target] || this.faderGains[target];
+    else throw new Error(`Unknown live target: ${target}`);
+    if (!destination) throw new Error('The audio engine has no matching input.');
+    node.connect(destination);
+    return () => { try { node.disconnect(destination); } catch (_) { /* already disconnected */ } };
+  }
+
   _getReversed(key) {
     if (!this.reversed) this.reversed = {};
     if (!this.reversed[key]) this.reversed[key] = reversedCopy(this.ctx, this.stems[key]);

@@ -38,6 +38,7 @@ import {
 import {
   isIosNative, iosGetInfo, iosSetNowPlaying, iosOnRemoteCommand, iosCanShare, iosShareBlob
 } from './ios-bridge.js';
+import { LiveInputEngine, wsUrlForServer } from './live-input.js';
 
 const TARGETS = ['mix', ...STEM_KEYS];
 const TARGET_LABELS = { mix: 'Mix', vocals: 'Vocals', drums: 'Drums', bass: 'Bass', other: 'Other' };
@@ -69,6 +70,8 @@ let redoStack = [];
 let midi = null;
 let midiSampler = null;
 let midiSnapshot = null;
+let liveInput = null;
+let liveSnapshot = null;
 let midiSync = { mapping: '', monitor: '', virtual: '', lastNotified: 0 };
 let historyGesture = { key: '', time: 0 };
 let desktopLogLines = [];
@@ -4421,6 +4424,107 @@ function setMode(mode, opts = {}) {
   if (opts.save !== false) { try { localStorage.setItem(LS.mode, state.mode); } catch (_) { /* ignore */ } }
 }
 
+function handleLiveInputChange(snapshot) {
+  liveSnapshot = snapshot;
+  renderLiveInputUI();
+}
+
+function renderLiveInputUI() {
+  if (!dom.liveInputPill) return;
+  const snap = liveSnapshot || { running: false, mode: 'idle', tone: 'idle', status: 'Idle.', level: 0 };
+  dom.liveInputPill.textContent = snap.running ? 'Live' : 'Off';
+  dom.liveInputPill.className = `status-pill${snap.running ? ' on' : (snap.tone === 'warn' ? ' warn' : '')}`;
+  if (dom.liveInputStatus) dom.liveInputStatus.textContent = snap.status || 'Idle. Choose a source and tap Start live input.';
+  if (dom.liveLevel) dom.liveLevel.value = Math.round(clamp(Number(snap.level) || 0, 0, 1) * 100);
+  if (dom.btnLiveStart) dom.btnLiveStart.disabled = Boolean(snap.running);
+  if (dom.btnLiveStop) dom.btnLiveStop.disabled = !snap.running && snap.mode === 'idle';
+}
+
+function liveSourceOptions(caps) {
+  const options = [{ value: 'tone', label: 'Test tone · 220 Hz (no microphone or PC needed)', disabled: false }];
+  for (const device of liveSnapshot?.devices || []) {
+    options.push({
+      value: `device:${device.deviceId}`,
+      label: `Microphone · ${device.label}`,
+      disabled: !caps.getUserMedia
+    });
+  }
+  if (!(liveSnapshot?.devices || []).length) {
+    options.push({
+      value: 'device:',
+      label: caps.getUserMedia ? 'Default microphone (tap Refresh sources to list devices)' : 'Microphone unavailable in this browser',
+      disabled: !caps.getUserMedia
+    });
+  }
+  return options;
+}
+
+async function refreshLiveSources() {
+  if (!liveInput) return;
+  const caps = liveInput.capabilities();
+  await liveInput.refreshDevices();
+  liveSnapshot = liveInput.snapshot();
+  if (dom.liveSourceSelect) {
+    const previous = dom.liveSourceSelect.value;
+    dom.liveSourceSelect.innerHTML = '';
+    for (const option of liveSourceOptions(caps)) {
+      const el = document.createElement('option');
+      el.value = option.value;
+      el.textContent = option.label;
+      el.disabled = option.disabled;
+      dom.liveSourceSelect.appendChild(el);
+    }
+    if ([...dom.liveSourceSelect.options].some((o) => o.value === previous && !o.disabled)) {
+      dom.liveSourceSelect.value = previous;
+    }
+  }
+  if (dom.liveStreamUrl && !dom.liveStreamUrl.value && state.serverUrl) {
+    try { dom.liveStreamUrl.value = wsUrlForServer(state.serverUrl, { pageHttps: location.protocol === 'https:' }); } catch (_) { /* mixed-content hint only */ }
+  }
+  renderLiveInputUI();
+}
+
+async function startLiveInput() {
+  if (!liveInput) return;
+  try {
+    const value = dom.liveSourceSelect?.value || 'tone';
+    if (value.startsWith('device:')) liveSnapshot = await liveInput.startDevice(value.slice('device:'.length));
+    else liveSnapshot = await liveInput.startTone();
+    renderLiveInputUI();
+  } catch (err) {
+    liveSnapshot = { ...liveInput.snapshot(), status: err?.message || 'Could not start live input.', tone: 'warn' };
+    renderLiveInputUI();
+    toast(liveSnapshot.status, 'error', 5200);
+  }
+}
+
+function stopLiveInput() {
+  if (!liveInput) return;
+  liveSnapshot = liveInput.stop();
+  renderLiveInputUI();
+}
+
+function streamLiveFromPc() {
+  if (!liveInput) return;
+  let url = (dom.liveStreamUrl?.value || '').trim();
+  try {
+    if (!url && state.serverUrl) url = wsUrlForServer(state.serverUrl, { pageHttps: location.protocol === 'https:' });
+    if (!url) throw new Error('Add the PC server URL first, or paste a wss:// live stream address.');
+    liveInput.startStream(url).then((snapshot) => {
+      liveSnapshot = snapshot;
+      renderLiveInputUI();
+    }).catch((err) => {
+      liveSnapshot = { ...liveInput.snapshot(), status: err?.message || 'The PC live stream failed.', tone: 'warn' };
+      renderLiveInputUI();
+      toast(liveSnapshot.status, 'error', 5200);
+    });
+  } catch (err) {
+    liveSnapshot = { ...liveInput.snapshot(), status: err?.message || 'The PC live stream failed.', tone: 'warn' };
+    renderLiveInputUI();
+    toast(liveSnapshot.status, 'error', 5200);
+  }
+}
+
 function updateCapabilityNotice() {
   if (!dom.capabilityNotice) return;
   const caps = browserCapabilities();
@@ -4429,7 +4533,7 @@ function updateCapabilityNotice() {
     ? `Audio engine running at ${sr ? `${(sr / 1000).toFixed(1)} kHz` : 'device rate'} · ${engine.keyLockActive ? 'independent key lock active' : 'turntable-linked pitch fallback'} · bitcrusher ${engine.bitcrusherWorklet ? 'worklet' : 'waveshaper fallback'}`
     : 'Audio engine not started yet — tap Launch Studio.';
   const rec = caps.mediaRecorder ? `Live recording: ${chooseAudioMime() || 'browser default container'}` : 'Live recording: unavailable';
-  dom.capabilityNotice.textContent = `${engineBit}. ${rec} · Offline WAV export: ${caps.offlineRender ? 'available' : 'unavailable'}. Accepted picker types: MP3, WAV, FLAC, AAC, M4A; Safari reports whether each file can decode. Offline stem splitting and the demo work fully on this device.`;
+  dom.capabilityNotice.textContent = `${engineBit}. ${rec} · Offline WAV export: ${caps.offlineRender ? 'available' : 'unavailable'}. Accepted picker types: MP3, WAV, FLAC, AAC, M4A; Safari reports whether each file can decode. Offline stem splitting and the demo work fully on this device. ${liveInput && liveInput.capabilities().getUserMedia ? 'Live microphone capture is available.' : 'Live microphone capture is unavailable in this browser; use the test tone or the PC stream.'}`;
 }
 
 async function updateSettingsDiagnostics() {
@@ -4440,6 +4544,10 @@ async function updateSettingsDiagnostics() {
   lines.push(`Key lock: ${engine.keyLockActive ? 'AudioWorklet active' : 'turntable-linked fallback'} · bitcrusher: ${engine.bitcrusherWorklet ? 'worklet' : 'waveshaper fallback'}`);
   lines.push(`Recorder: ${caps.mediaRecorder ? (chooseAudioMime() || 'default container') : 'unavailable'} · offline WAV: ${caps.offlineRender ? 'yes' : 'no'}`);
   lines.push(`Network: ${navigator.onLine ? 'online' : 'offline'} · Service worker: ${caps.serviceWorker ? 'supported' : 'unavailable'} · Display: ${caps.standalone ? 'home-screen app' : 'browser tab'}`);
+  if (liveInput) {
+    const live = liveInput.snapshot();
+    lines.push(`Live input: ${live.running ? live.source : 'idle'} · microphone ${live.capabilities.getUserMedia ? 'available' : 'unavailable'} · WebSocket ${live.capabilities.webSocket ? 'ready' : 'unavailable'}`);
+  }
   try {
     const est = await estimateStorage();
     if (est) lines.push(`Storage: ${fmtBytes(est.usage)} used of ${fmtBytes(est.quota)} available`);
@@ -6285,6 +6393,10 @@ function bindEvents() {
   });
 
   // File import
+  if (dom.btnLiveStart) dom.btnLiveStart.addEventListener('click', () => { startLiveInput(); });
+  if (dom.btnLiveStop) dom.btnLiveStop.addEventListener('click', stopLiveInput);
+  if (dom.btnLiveRefresh) dom.btnLiveRefresh.addEventListener('click', () => { refreshLiveSources().catch(() => {}); });
+  if (dom.btnLiveStream) dom.btnLiveStream.addEventListener('click', streamLiveFromPc);
   dom.btnPickFiles.addEventListener('click', () => dom.fileInput.click());
   dom.fileInput.addEventListener('change', () => {
     // Copy the live FileList before clearing the input; clearing .value can
@@ -6650,6 +6762,7 @@ async function boot() {
     getTransportInfo: getMidiTransportInfo
   });
   midiSnapshot = midi.getSnapshot();
+  liveInput = new LiveInputEngine(engine, { onChange: handleLiveInputChange });
   setMode(state.mode, { save: false });
   dom.spotifyRedirectUri.textContent = `${location.origin}${location.pathname}`;
   if (spotify.clientId) dom.spotifyClientId.value = spotify.clientId;
@@ -6667,6 +6780,9 @@ async function boot() {
   refreshOfflineLibrary();
   renderServerLibrary([], '');
   renderCacheUI();
+  liveSnapshot = liveInput.snapshot();
+  renderLiveInputUI();
+  refreshLiveSources().catch(() => {});
   updateServerUI();
   renderSessionList();
   renderProjectUI();
@@ -6725,6 +6841,7 @@ if (typeof window !== 'undefined') {
       get midi() { return midi; },
       get midiSampler() { return midiSampler; },
       get midiSnapshot() { return midiSnapshot; },
+      get liveInput() { return liveInput; },
       get project() { return liveProject; },
       refreshServerCache,
       clearAllCachedStems,
